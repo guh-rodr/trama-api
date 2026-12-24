@@ -31,6 +31,7 @@ export class SaleService {
     variantId: string,
     saleId: string,
     quantity: number,
+    date: Date,
     prismaClient: Prisma.TransactionClient | PrismaClient = this.prisma,
   ) {
     const result = await prismaClient.productVariant.updateMany({
@@ -43,7 +44,7 @@ export class SaleService {
     }
 
     await prismaClient.stockMovement.create({
-      data: { type: 'EXIT', origin: 'SALE', quantity, saleId, variantId },
+      data: { type: 'EXIT', origin: 'SALE', quantity, saleId, variantId, date },
     });
   }
 
@@ -265,7 +266,7 @@ export class SaleService {
 
       await Promise.all(
         [...variantFrequency.entries()].map(([variantId, quantity]) =>
-          this.updateVariantStock(variantId, sale.id, quantity, tx),
+          this.updateVariantStock(variantId, sale.id, quantity, purchasedAt, tx),
         ),
       );
 
