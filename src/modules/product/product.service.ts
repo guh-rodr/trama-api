@@ -159,6 +159,19 @@ export class ProductService {
       for (const v of variants) {
         const newVariant = await this.createVariant(product.id, v, tx);
 
+        if (v.quantity > 0) {
+          await tx.stockMovement.create({
+            data: {
+              type: 'ENTRY',
+              origin: 'PURCHASE',
+              reason: 'Estoque inicial do produto',
+              unitCost: v.costPrice,
+              quantity: v.quantity,
+              variantId: newVariant.id,
+            },
+          });
+        }
+
         newVariants.push(newVariant);
       }
 
