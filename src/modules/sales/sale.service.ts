@@ -1,7 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from 'generated/prisma/browser';
 import { PrismaClient } from 'generated/prisma/client';
-import { ReceivableUncheckedCreateInput } from 'generated/prisma/models';
 import { DateTime } from 'luxon';
 import { buildPrismaFilter } from 'src/common/utils/filter.util';
 import { buildPrismaPagination } from 'src/common/utils/pagination.util';
@@ -13,6 +12,8 @@ import { ListSalesBodyDto, ListSalesQueryDto } from './dto/list-sales.dto';
 import { SaleListResponseDto, SaleRowDto } from './dto/sale-response.dto';
 import { SALE_FILTERS_MAP } from './sale.filters';
 import { SALE_SORTABLE_FIELDS } from './sale.sort';
+
+type SalePaymentInput = CreateSaleBodyDto['payments'][number];
 
 @Injectable()
 export class SaleService {
@@ -32,20 +33,81 @@ export class SaleService {
     quantity: number,
     prismaClient: Prisma.TransactionClient | PrismaClient = this.prisma,
   ) {
-    await prismaClient.productVariant.update({
-      where: { id: variantId },
-      data: {
-        quantity: { decrement: quantity },
-        stockMovements: {
-          create: {
-            type: 'EXIT',
-            origin: 'SALE',
-            quantity,
-            saleId: saleId,
-          },
-        },
-      },
+    const result = await prismaClient.productVariant.updateMany({
+      where: { id: variantId, quantity: { gte: quantity } },
+      data: { quantity: { decrement: quantity } },
     });
+
+    if (result.count === 0) {
+      throw new BadRequestException(`Estoque insuficiente para a variante '${variantId}'`);
+    }
+
+    await prismaClient.stockMovement.create({
+      data: { type: 'EXIT', origin: 'SALE', quantity, saleId, variantId },
+    });
+  }
+
+  private validatePaymentPlans(payments: SalePaymentInput[], customerId?: string) {
+    if (payments.length === 0) throw new BadRequestException('Selecione ao menos uma forma de pagamento');
+
+    for (const payment of payments) {
+      if (!Number.isInteger(payment.value) || payment.value <= 0) {
+        throw new BadRequestException('O valor de cada forma de pagamento deve ser maior que zero');
+      }
+
+      const hasInstallmentCount = payment.installmentCount != null;
+      const hasDueInDays = payment.dueInDays != null;
+
+      if (payment.method === 'CUSTOMER_ACCOUNT') {
+        if (!customerId) throw new BadRequestException('Selecione um cliente para usar a conta cliente');
+
+        if (hasInstallmentCount === hasDueInDays) {
+          throw new BadRequestException('Conta cliente exige um prazo ou um número de parcelas');
+        }
+
+        if (
+          hasInstallmentCount &&
+          (!Number.isInteger(payment.installmentCount) ||
+            payment.installmentCount! < 2 ||
+            payment.installmentCount! > 6)
+        ) {
+          throw new BadRequestException('O parcelamento da conta cliente deve ser de 2x a 6x');
+        }
+
+        if (hasDueInDays && (!Number.isInteger(payment.dueInDays) || payment.dueInDays! <= 0)) {
+          throw new BadRequestException('O prazo da conta cliente deve ser um número inteiro de dias maior que zero');
+        }
+      } else if (payment.method === 'CREDIT_CARD') {
+        if (
+          hasDueInDays ||
+          !hasInstallmentCount ||
+          !Number.isInteger(payment.installmentCount) ||
+          payment.installmentCount! < 1 ||
+          payment.installmentCount! > 12
+        ) {
+          throw new BadRequestException('Crédito exige um número válido de parcelas entre 1x e 12x');
+        }
+      } else if (hasInstallmentCount || hasDueInDays) {
+        throw new BadRequestException('Dinheiro, PIX e débito são pagamentos à vista');
+      }
+
+      if (hasInstallmentCount && payment.value < payment.installmentCount!) {
+        throw new BadRequestException('O valor informado não cobre o valor mínimo de cada parcela');
+      }
+    }
+  }
+
+  private splitInstallments(total: number, count: number) {
+    const baseAmount = Math.floor(total / count);
+    const remainder = total % count;
+
+    return Array.from({ length: count }, (_, index) => baseAmount + (index < remainder ? 1 : 0));
+  }
+
+  private isPaidAtSale(payment: SalePaymentInput) {
+    return (
+      payment.method !== 'CUSTOMER_ACCOUNT' && (payment.method !== 'CREDIT_CARD' || payment.installmentCount === 1)
+    );
   }
 
   private calcSaleSummary(items: CreateSaleBodyDto['items'], variantsMapping: Map<string, any>) {
@@ -69,187 +131,208 @@ export class SaleService {
   }
 
   async create(data: CreateSaleBodyDto) {
-    const variantsIds = data.items.map((i) => i.variantId);
-    const variantsFrequency = this.getVariantsFrequency(variantsIds);
+    if (data.items.length === 0) throw new BadRequestException('Adicione ao menos um item à venda');
+    this.validatePaymentPlans(data.payments, data.customerId);
 
-    const sale = await this.prisma.$transaction(async (tx) => {
+    for (const item of data.items) {
+      if (!item.productId || !item.variantId || !Number.isInteger(item.salePrice) || item.salePrice <= 0) {
+        throw new BadRequestException('Todos os itens devem ter produto, variante e preço válido');
+      }
+    }
+
+    const paymentTotal = data.payments.reduce((sum, payment) => sum + payment.value, 0);
+    if (!Number.isSafeInteger(paymentTotal)) throw new BadRequestException('O total dos pagamentos é inválido');
+
+    const purchasedAt = DateTime.fromISO(data.purchasedAt, { zone: 'America/Sao_Paulo' }).toJSDate();
+    const variantFrequency = this.getVariantsFrequency(data.items.map((item) => item.variantId));
+
+    return this.prisma.$transaction(async (tx) => {
       const variants = await tx.productVariant.findMany({
-        where: { id: { in: variantsIds } },
+        where: { id: { in: [...variantFrequency.keys()] }, deletedAt: null },
         select: {
           id: true,
+          productId: true,
+          quantity: true,
           averageCost: true,
           costPrice: true,
-          salePrice: true,
           product: { select: { name: true, category: { select: { name: true } } } },
         },
       });
+      const variantsById = new Map(variants.map((variant) => [variant.id, variant]));
 
-      const variantsMapping = new Map(variants.map(({ id, ...variant }) => [id, variant]));
-
-      if (variants.length < data.items.length) {
-        const unknownItem = data.items.find((i) => !variantsMapping.get(i.variantId));
-        throw new BadRequestException(`A variante '${unknownItem.variantId}' não foi encontrada`);
+      for (const item of data.items) {
+        const variant = variantsById.get(item.variantId);
+        if (!variant || variant.productId !== item.productId) {
+          throw new BadRequestException(`A variante '${item.variantId}' não pertence ao produto informado`);
+        }
       }
 
-      const summary = this.calcSaleSummary(data.items, variantsMapping);
+      const summary = this.calcSaleSummary(data.items, variantsById);
+      if (!Number.isSafeInteger(summary.total) || summary.total <= 0) {
+        throw new BadRequestException('O total da venda deve ser maior que zero');
+      }
+      if (paymentTotal !== summary.total) {
+        throw new BadRequestException('A soma dos pagamentos deve corresponder ao total da venda');
+      }
 
-      const purchasedAt = DateTime.fromISO(data.purchasedAt, { zone: 'America/Sao_Paulo' }).toJSDate();
+      for (const [variantId, quantity] of variantFrequency) {
+        const variant = variantsById.get(variantId);
+        if (!variant || variant.quantity < quantity) {
+          throw new BadRequestException(`Estoque insuficiente para a variante '${variantId}'`);
+        }
+      }
 
-      const saleItems: Prisma.SaleItemCreateManySaleInput[] = data.items.map((item) => {
-        const { averageCost, costPrice, product } = variantsMapping.get(item.variantId);
+      if (data.customerId) {
+        const customer = await tx.contact.findFirst({
+          where: { id: data.customerId, type: 'CUSTOMER', deletedAt: null },
+          select: { id: true },
+        });
+        if (!customer) throw new BadRequestException('O cliente informado não foi encontrado');
+      }
 
-        return {
-          categoryName: product.category.name,
-          productName: product.name,
-          costPrice: averageCost ?? costPrice ?? 0,
-          salePrice: item.salePrice,
-          variantId: item.variantId,
-        };
-      });
-
-      // registra a venda
-      const createdSale = await tx.sale.create({
+      const sale = await tx.sale.create({
         data: {
           ...summary,
-          customerId: data.customerId,
           purchasedAt,
+          customerId: data.customerId,
           items: {
-            createMany: { data: saleItems },
-          },
-        },
-        include: {
-          customer: { select: { name: true } },
-          receivables: {
-            select: { id: true },
+            create: data.items.map((item) => {
+              const variant = variantsById.get(item.variantId)!;
+              return {
+                variantId: variant.id,
+                productName: variant.product.name,
+                categoryName: variant.product.category?.name ?? 'Sem categoria',
+                costPrice: variant.averageCost ?? variant.costPrice ?? 0,
+                salePrice: item.salePrice,
+              };
+            }),
           },
         },
       });
 
-      const receivablesToCreate: ReceivableUncheckedCreateInput[] = [];
-
-      if (data.paymentTerm === 'IMMEDIATE') {
-        if (data.payments.length === 0) throw new BadRequestException('Nenhum pagamento definido');
-
-        receivablesToCreate.push({
-          status: 'PAID',
-          type: 'IMMEDIATE',
-          saleId: createdSale.id,
-          customerId: data.customerId,
-          total: summary.total,
-          paid: summary.total,
-          description: 'Venda à vista',
-          occurredAt: purchasedAt,
-          dueAt: purchasedAt,
-          allocations: {
-            create: data.payments.map((p) => ({
-              amount: p.value,
-              payment: {
-                create: {
-                  type: 'CHARGE',
-                  method: p.method,
-                  total: p.value,
-                  paidAt: purchasedAt,
-                  transaction: {
-                    create: {
-                      ocurredAt: purchasedAt,
-                      origin: 'PAYMENT',
-                      category: 'SALES_REVENUE',
-                      flow: 'INFLOW',
-                      description: 'Venda realizada',
-                      value: p.value,
-                    },
-                  },
-                },
-              },
-            })),
+      for (const payment of data.payments) {
+        const paymentPlan = await tx.salePaymentPlan.create({
+          data: {
+            saleId: sale.id,
+            method: payment.method,
+            total: payment.value,
+            installmentCount: payment.installmentCount,
+            dueInDays: payment.dueInDays,
           },
         });
-      }
 
-      if (data.paymentTerm === 'INSTALLMENT') {
-        if (data.receivables.length === 0) throw new BadRequestException('Nenhuma parcela definida');
+        const planReceivables = this.buildReceivablesForPlan(payment, purchasedAt);
+        for (const receivable of planReceivables) {
+          const isPaid = this.isPaidAtSale(payment);
 
-        data.receivables.forEach((r, idx) => {
-          const dueAt = DateTime.fromISO(r.dueDate, { zone: 'America/Sao_Paulo' }).toJSDate();
-
-          receivablesToCreate.push({
-            customerId: data.customerId,
-            saleId: createdSale.id,
-            status: 'PENDING',
-            type: 'INSTALLMENT',
-            installmentCount: data.receivables.length,
-            installmentIdx: idx + 1,
-            total: r.value,
-            description: `Venda parcelada - ${data.receivables.length}x`,
-            occurredAt: purchasedAt,
-            dueAt,
-          });
-        });
-      }
-
-      if (data.paymentTerm === 'TAB') {
-        receivablesToCreate.push({
-          saleId: createdSale.id,
-          customerId: data.customerId,
-          status: 'PENDING',
-          total: summary.total - (data.entry?.value ?? 0),
-          type: 'TAB',
-          description: 'Venda na nota',
-          occurredAt: purchasedAt,
-        });
-      }
-
-      if (data.paymentTerm !== 'IMMEDIATE' && data.entry) {
-        receivablesToCreate.push({
-          status: 'PAID',
-          type: 'IMMEDIATE',
-          saleId: createdSale.id,
-          customerId: data.customerId,
-          total: data.entry.value,
-          paid: data.entry.value,
-          dueAt: null,
-          description: '',
-          occurredAt: purchasedAt,
-          allocations: {
-            create: {
-              amount: data.entry.value,
-              payment: {
-                create: {
-                  type: 'CHARGE',
-                  method: data.entry.method,
-                  total: data.entry.value,
-                  paidAt: purchasedAt,
-                  transaction: {
-                    create: {
-                      ocurredAt: purchasedAt,
-                      category: 'SALES_REVENUE',
-                      origin: 'PAYMENT',
-                      description: 'Entrada',
-                      flow: 'INFLOW',
-                      value: data.entry.value,
+          await tx.receivable.create({
+            data: {
+              ...receivable,
+              sale: { connect: { id: sale.id } },
+              paymentPlan: { connect: { id: paymentPlan.id } },
+              customer: data.customerId ? { connect: { id: data.customerId } } : undefined,
+              ...(isPaid
+                ? {
+                    allocations: {
+                      create: {
+                        amount: receivable.total,
+                        payment: {
+                          create: {
+                            type: 'CHARGE',
+                            method: payment.method === 'CUSTOMER_ACCOUNT' ? undefined : payment.method,
+                            total: receivable.total,
+                            paidAt: purchasedAt,
+                            transaction: {
+                              create: {
+                                ocurredAt: purchasedAt,
+                                origin: 'PAYMENT',
+                                category: 'SALES_REVENUE',
+                                flow: 'INFLOW',
+                                description: 'Venda realizada',
+                                value: receivable.total,
+                              },
+                            },
+                          },
+                        },
+                      },
                     },
-                  },
-                },
-              },
+                  }
+                : {}),
             },
-          },
-        });
+          });
+        }
       }
 
-      // cria os recebiveis, pagamentos e allocations
-      await Promise.all(receivablesToCreate.map((receivable) => tx.receivable.create({ data: receivable })));
-
-      // atualiza o estoque das variantes e cria a mov. estoque
       await Promise.all(
-        [...variantsFrequency.entries()].map(([variantId, quantity]) =>
-          this.updateVariantStock(variantId, createdSale.id, quantity, tx),
+        [...variantFrequency.entries()].map(([variantId, quantity]) =>
+          this.updateVariantStock(variantId, sale.id, quantity, tx),
         ),
       );
 
-      return createdSale;
+      return tx.sale.findUniqueOrThrow({
+        where: { id: sale.id },
+        include: {
+          customer: { select: { id: true, name: true } },
+          paymentPlans: {
+            include: {
+              receivables: { select: { id: true, total: true, status: true, dueAt: true } },
+            },
+          },
+        },
+      });
     });
+  }
 
-    return sale;
+  private buildReceivablesForPlan(payment: SalePaymentInput, purchasedAt: Date) {
+    const occurredAt = purchasedAt;
+
+    if (this.isPaidAtSale(payment)) {
+      return [
+        {
+          type: 'IMMEDIATE' as const,
+          status: 'PAID' as const,
+          total: payment.value,
+          paid: payment.value,
+          description: 'Venda paga à vista',
+          occurredAt,
+          dueAt: purchasedAt,
+          paidAt: purchasedAt,
+        },
+      ];
+    }
+
+    if (payment.dueInDays != null) {
+      const dueAt = DateTime.fromJSDate(purchasedAt, { zone: 'America/Sao_Paulo' })
+        .plus({ days: payment.dueInDays })
+        .toJSDate();
+
+      return [
+        {
+          type: 'TAB' as const,
+          status: 'PENDING' as const,
+          total: payment.value,
+          description: `Conta cliente - vencimento em ${payment.dueInDays} dias`,
+          occurredAt,
+          dueAt,
+        },
+      ];
+    }
+
+    const installmentCount = payment.installmentCount!;
+    const installmentAmounts = this.splitInstallments(payment.value, installmentCount);
+
+    return installmentAmounts.map((amount, index) => ({
+      type: 'INSTALLMENT' as const,
+      status: 'PENDING' as const,
+      total: amount,
+      installmentIdx: index + 1,
+      installmentCount,
+      description: `Venda parcelada - ${installmentCount}x`,
+      occurredAt,
+      dueAt: DateTime.fromJSDate(purchasedAt, { zone: 'America/Sao_Paulo' })
+        .plus({ months: index + 1 })
+        .toJSDate(),
+    }));
   }
 
   async getOverview(saleId: string) {
